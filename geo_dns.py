@@ -1,0 +1,262 @@
+"""Plan GeoDNS records and query CDN addresses with EDNS Client Subnet."""
+
+import json
+import threading
+import time
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from ipaddress import ip_address, ip_network
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+from dnslib import DNSError, DNSRecord, EDNS0, QTYPE, RCODE
+
+from dns_ecs import ecs_option, read_ecs
+
+PROVINCES = {
+    "华北": dict(北京="Beijing", 天津="Tianjin", 河北="Hebei", 山西="Shanxi", 内蒙古="Neimenggu"),
+    "东北": dict(辽宁="Liaoning", 吉林="Jilin", 黑龙江="Heilongjiang"),
+    "西北": dict(陕西="Shaanxi", 甘肃="Gansu", 青海="Qinghai", 宁夏="Ningxia", 新疆="Xinjiang"),
+    "华中": dict(河南="Henan", 湖北="Hubei", 湖南="Hunan"),
+    "华东": dict(上海="Shanghai", 江苏="Jiangsu", 浙江="Zhejiang", 安徽="Anhui", 福建="Fujian", 江西="Jiangxi", 山东="Shandong"),
+    "华南": dict(广东="Guangdong", 广西="Guangxi", 海南="Hainan"),
+    "西南": dict(重庆="Chongqing", 四川="Sichuan", 贵州="Guizhou", 云南="Yunnan", 西藏="Xizang"),
+}
+PROVINCE_IDS = {province: code for group in PROVINCES.values() for province, code in group.items()}
+CARRIERS = dict(电信="Dianxin", 移动="Yidong", 联通="Liantong")
+CONTINENTS = {
+    "AP": "亚太地区", "OA": "大洋洲", "AF": "非洲", "LA": "南美洲",
+    "NA": "北美洲", "EU": "欧洲", "ANTARCTICA": "南极洲",
+}
+COUNTRY_GROUPS = {
+    "AP": "HK TW MO JP SG IL IN KR PH", "OA": "AU NZ", "AF": "ZA EG",
+    "LA": "BR CL AR", "NA": "US CA", "EU": "DE GB NL TR", "ANTARCTICA": "AQ",
+}
+COUNTRY_CONTINENT = {country: group for group, countries in COUNTRY_GROUPS.items() for country in countries.split()}
+# Public registry prefixes or established home network samples, used when the group has no observations.
+CONTINENT_SEEDS = {
+    "AP": ("116.14.0.0/24",), "OA": ("120.144.0.0/24",), "AF": ("105.232.0.0/24",),
+    "LA": ("177.100.0.0/24",), "NA": ("71.212.0.0/24",), "EU": ("80.146.0.0/24",),
+    "ANTARCTICA": ("23.154.160.0/24", "2604:17c0::/56"),
+}
+PROVIDERS = {
+    "腾讯": "https://doh.pub/dns-query",
+    "阿里": "https://dns.alidns.com/dns-query",
+    "Google": "https://dns.google/dns-query",
+}
+DOMESTIC_CHAIN = ("腾讯", "阿里", "Google")
+FOREIGN_CHAIN = ("Google", "腾讯", "阿里")
+FIELDS = {"ip", "country_code", "country", "province", "carrier", "subnet"}
+MAX_RECORDS = 50
+
+
+def load_samples(path, supplement_path=None):
+    rows = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("query_subnet.json 必须是非空 JSON 数组")
+    domestic, foreign, names, labels = defaultdict(dict), defaultdict(dict), {}, {}
+    for index, row in enumerate(rows, 1):
+        if not isinstance(row, dict) or set(row) != FIELDS:
+            raise ValueError(f"第 {index} 条样本需要字段 {', '.join(sorted(FIELDS))}")
+        address, network = ip_address(row["ip"]), ip_network(row["subnet"])
+        code, country, province, carrier = (row[key] for key in ("country_code", "country", "province", "carrier"))
+        if (
+            address not in network or not address.is_global or address.is_multicast or not network.is_global
+            or network.network_address.is_multicast or not network.prefixlen
+            or len(code) != 2 or not code.isascii() or not code.isalpha() or not code.isupper() or not country
+        ):
+            raise ValueError(f"第 {index} 条样本的地址、前缀或国家地区无效")
+        if code == "CN":
+            if province not in PROVINCE_IDS or carrier not in CARRIERS:
+                raise ValueError(f"第 {index} 条样本的省份或运营商无效")
+            domestic[province, carrier][network] = None
+        else:
+            if province or carrier:
+                raise ValueError(f"第 {index} 条境外样本的省份和运营商需留空")
+            foreign[code][network] = None
+        names[code] = country
+        label = (code, province, carrier)
+        for previous, previous_label in labels.items():
+            if previous.version == network.version and previous.overlaps(network) and previous_label != label:
+                raise ValueError(f"采样网段 {network} 与 {previous} 的归属冲突")
+        labels[network] = label
+    if supplement_path is not None:
+        supplement = json.loads(supplement_path.read_text(encoding="utf-8-sig"))
+        for row in supplement["records"]:
+            province, carrier = row["province"], row["carrier"]
+            network = ip_network(row["subnet"])
+            province_network = ip_network(row["province_cidr"])
+            carrier_network = ip_network(row["isp_cidr"])
+            if (
+                province not in PROVINCE_IDS or carrier not in CARRIERS or not network.is_global
+                or not network.prefixlen or network.network_address.is_multicast
+                or network.version != province_network.version or network.version != carrier_network.version
+                or not network.subnet_of(province_network) or not network.subnet_of(carrier_network)
+            ):
+                raise ValueError(f"省份和运营商网段的交集无效：{province}{carrier} {network}")
+            key = province, carrier
+            if key in domestic:
+                continue
+            if any(
+                previous.version == network.version and previous.overlaps(network)
+                and label != ("CN", province, carrier)
+                for previous, label in labels.items()
+            ):
+                raise ValueError(f"补充网段归属冲突：{province}{carrier} {network}")
+            labels[network] = ("CN", province, carrier)
+            domestic[key][network] = None
+    if not domestic:
+        raise ValueError("缺少国内样本，无法生成全网默认线路")
+    return domestic, foreign, names
+
+
+def build_plan(samples, system_lines=None):
+    domestic, foreign, names = samples
+    catalog = {line.id: line for line in system_lines} if system_lines is not None else None
+    plans = {}
+
+    def add(line, name, groups, cn, fallback=""):
+        if catalog is not None and line not in catalog:
+            print(f"⚠️ 华为云未列出线路 {name} ({line})")
+            return
+        plans[line] = (name, groups, cn, fallback)
+
+    add("default_view", "全网默认", list(domestic.values()), True)
+    add("Abroad", "境外默认", list(foreign.values()), False)
+    for province, province_id in PROVINCE_IDS.items():
+        for carrier, carrier_id in CARRIERS.items():
+            networks = domestic.get((province, carrier), {})
+            add(f"{carrier_id}_{province_id}", f"{province}{carrier}", [networks], True)
+
+    antarctica = "ANTARCTICA"
+    if catalog is not None:
+        antarctica = next(
+            (line.id for line in catalog.values() if line.name.startswith("南极洲")),
+            antarctica,
+        )
+    countries_by_continent = defaultdict(list)
+    for code, networks in foreign.items():
+        line_id = code
+        if catalog is not None and (line_id not in catalog or line_id in CONTINENTS):
+            line_id = next(
+                (line.id for line in catalog.values()
+                 if line.id not in CONTINENTS and line.name.split("_")[-1] == names[code]), ""
+            )
+        region = COUNTRY_CONTINENT.get(code)
+        if catalog is not None:
+            listed = catalog.get(line_id)
+            ancestors = set()
+            while listed and listed.id not in ancestors:
+                ancestors.add(listed.id)
+                if listed.id in CONTINENTS or listed.id == antarctica:
+                    region = "ANTARCTICA" if listed.id == antarctica else listed.id
+                    break
+                listed = catalog.get(listed.father_id)
+        if region:
+            countries_by_continent[region].append(networks)
+        else:
+            print(f"⚠️ 无法确定 {names[code]} ({code}) 的华为云大洲线路")
+        if code != "AQ":
+            add(line_id or f"未确认-{code}", names[code], [networks], False)
+    for continent, name in CONTINENTS.items():
+        groups = countries_by_continent[continent]
+        fallback = ""
+        if not groups:
+            groups = [{ip_network(value): None for value in CONTINENT_SEEDS[continent]}]
+            fallback = "模拟 " + ", ".join(CONTINENT_SEEDS[continent])
+        add(antarctica if continent == "ANTARCTICA" else continent, name, groups, False, fallback)
+    return plans
+
+
+def round_robin(groups, limit=MAX_RECORDS):
+    result = {}
+    iterators = [iter(group) for group in groups]
+    while iterators:
+        active = []
+        for values in iterators:
+            for address in values:
+                if address not in result:
+                    result[address] = None
+                    if len(result) == limit:
+                        return list(result)
+                    active.append(values)
+                    break
+        iterators = active
+    return list(result)
+
+
+class DoHResolver:
+    def __init__(self, domain):
+        self.domain = domain
+        self.locks = {provider: threading.Lock() for provider in PROVIDERS}
+        self.next_request = dict.fromkeys(PROVIDERS, 0.0)
+        self.rate_limited_until = dict.fromkeys(PROVIDERS, 0.0)
+
+    def query(self, job):
+        network, kind, domestic = job
+        question = DNSRecord.question(self.domain, kind)
+        question.header.id = 0
+        question.add_ar(EDNS0(opts=[ecs_option(network)]))
+        packet = question.pack()
+        chain = DOMESTIC_CHAIN if domestic else FOREIGN_CHAIN
+        reasons = []
+        for provider in chain:
+            try:
+                with self.locks[provider]:
+                    now = time.monotonic()
+                    if now < self.rate_limited_until[provider]:
+                        reasons.append(f"{provider} 限流")
+                        continue
+                    time.sleep(max(0, self.next_request[provider] - now))
+                    self.next_request[provider] = time.monotonic() + 0.20
+                request = Request(PROVIDERS[provider], data=packet, headers={
+                    "Accept": "application/dns-message", "Content-Type": "application/dns-message",
+                })
+                with urlopen(request, timeout=5) as response:
+                    reply = DNSRecord.parse(response.read(65536))
+                ecs = read_ecs(reply)
+                if (
+                    reply.header.qr and not reply.header.tc and reply.header.id == question.header.id
+                    and reply.questions == question.questions and reply.header.rcode == RCODE.NOERROR
+                    and ecs is not None and ecs[0] == network and ecs[1] > 0
+                ):
+                    result = list(dict.fromkeys(
+                        str(address) for rr in reply.rr
+                        if rr.rtype == QTYPE.reverse[kind]
+                        and (address := ip_address(str(rr.rdata))).is_global and not address.is_multicast
+                    ))
+                    if result:
+                        return result
+                    reasons.append(f"{provider} 无{kind}")
+                else:
+                    reasons.append(f"{provider} ECS或DNS应答无效")
+            except HTTPError as exc:
+                if exc.code == 429:
+                    with self.locks[provider]:
+                        self.rate_limited_until[provider] = time.monotonic() + 60
+                reasons.append(f"{provider} HTTP {exc.code}")
+            except (OSError, ValueError, DNSError) as exc:
+                reasons.append(f"{provider} {type(exc).__name__}")
+        print(f"⚠️ {network} {kind}：{'，'.join(reasons)}")
+        return []
+
+
+def resolve_plan(plans, domain, kinds, workers):
+    grouped_jobs = {}
+    for line, (_, groups, cn, _) in plans.items():
+        for kind in kinds:
+            version = 4 if kind == "A" else 6
+            jobs_for_line = []
+            for group in groups:
+                preferred = [network for network in group if network.version == version]
+                jobs_for_line.append([(network, kind, cn) for network in (preferred or group)])
+            grouped_jobs[line, kind] = jobs_for_line
+    jobs = dict.fromkeys(job for groups in grouped_jobs.values() for group in groups for job in group)
+    print(f"📡 {domain}：{len(jobs)} 个不同的 ECS 查询，{len(plans)} 条线路")
+    resolver = DoHResolver(domain)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = dict(zip(jobs, pool.map(resolver.query, jobs)))
+    return {
+        key: round_robin(round_robin(results[job] for job in group) for group in groups)
+        for key, groups in grouped_jobs.items()
+    }
