@@ -11,7 +11,7 @@ from urllib.request import Request, urlopen
 from dotenv import load_dotenv
 from filelock import FileLock, Timeout
 
-from geo_dns import RECORD_TYPES, build_plan, load_samples, resolve_plan
+from geo_dns import CARRIERS, PROVINCE_IDS, RECORD_TYPES, build_plan, load_samples, resolve_plan
 from huawei_dns import SDK_ERRORS, list_system_lines, normalized_name, sdk_client, sync_records
 
 ROOT = Path(__file__).resolve().parent
@@ -42,34 +42,58 @@ def notification_text(results, plans):
         yield f"{icons[status]} [{plans[line][0]}] {kind} {detail}"
 
 
+def notification_card(domain, plans, values, country_names):
+    country_codes = {name: code for code, name in country_names.items() if code not in {"CN", "AQ"}}
+    sections = {"默认线路": [], "境外大洲": [], "🌐 境外国家和地区": []}
+
+    def counts(line):
+        return tuple(str(len(values[line, kind])) if (line, kind) in values else "—" for kind in ("A", "AAAA"))
+
+    def table(title, headers, rows):
+        rules = ["---"] + ["---:"] * (len(headers) - 1)
+        lines = [f"**{title}**", ""]
+        for row in (headers, rules, *rows):
+            cells = [cell.replace("|", r"\|").replace("\n", " ").replace("\r", " ") for cell in row]
+            lines.append("| " + " | ".join(cells) + " |")
+        return {"tag": "markdown", "content": "\n".join(lines)}
+
+    provinces = {code: name for name, code in PROVINCE_IDS.items()}
+    domestic_rows = {}
+    for line, (name, _, domestic, _) in plans.items():
+        if line in {"default_view", "Abroad"}:
+            sections["默认线路"].append((name, *counts(line)))
+        elif domestic:
+            carrier, _, province = line.partition("_")
+            if carrier in CARRIERS.values() and province in provinces:
+                domestic_rows.setdefault(province, {})[carrier] = " / ".join(counts(line))
+        elif name in country_codes:
+            code = country_codes[name]
+            flag = "".join(chr(0x1F1E6 + ord(letter) - ord("A")) for letter in code)
+            sections["🌐 境外国家和地区"].append((f"{flag} {name} **{code}**", *counts(line)))
+        else:
+            sections["境外大洲"].append((name, *counts(line)))
+
+    elements = [{"tag": "markdown", "content": f"目标域名　`{domain.rstrip('.')}`\n本轮查询地址数量"}]
+    for title, rows in sections.items():
+        if rows:
+            elements.append(table(title, ("线路", "A", "AAAA"), rows))
+    if domestic_rows:
+        rows = [
+            (provinces[province], *(numbers.get(carrier, "—") for carrier in CARRIERS.values()))
+            for province, numbers in domestic_rows.items()
+        ]
+        elements.append(table("境内省级运营商（A / AAAA）", ("省份", *CARRIERS), rows))
+    return {
+        "schema": "2.0",
+        "header": {"template": "blue", "title": {"tag": "plain_text", "content": "ESA 边缘节点变更"}},
+        "body": {"elements": elements},
+    }
+
+
 def notify(webhook, domain, plans, values, country_names):
     if not webhook:
         return False
-    flags = {
-        name: "".join(chr(0x1F1E6 + ord(letter) - ord("A")) for letter in code)
-        for code, name in country_names.items() if code not in {"CN", "AQ"}
-    }
-    sections = {"默认线路": [], "境外大洲": [], "境外国家和地区": [], "境内省级运营商": []}
-    for line, (name, _, domestic, _) in plans.items():
-        if line in {"default_view", "Abroad"}:
-            section = "默认线路"
-        elif domestic:
-            section = "境内省级运营商"
-        elif name in flags:
-            section = "境外国家和地区"
-            name = f"{flags[name]} {name}"
-        else:
-            section = "境外大洲"
-        counts = " · ".join(
-            f"{kind} {len(values[line, kind])}" for kind in ("A", "AAAA") if (line, kind) in values
-        )
-        sections[section].append(f"{name}  {counts}")
-    blocks = [f"目标域名：{domain}", "本轮查询 IP 数"]
-    blocks.extend("\n".join([section, *lines]) for section, lines in sections.items() if lines)
-    body = {"msg_type": "post", "content": {"post": {"zh_cn": {
-        "title": "ESA 边缘节点变更",
-        "content": [[{"tag": "text", "text": block}] for block in blocks],
-    }}}}
+    body = {"msg_type": "interactive", "card": notification_card(domain, plans, values, country_names)}
     payload = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if len(payload) > 20_000:
         print("⚠️ 飞书通知超过 20 KB")

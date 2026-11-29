@@ -255,11 +255,11 @@ class DoHResolver:
 
 def resolve_plan(plans, domain, kinds, workers):
     grouped_jobs = {}
-    for kind in RECORD_TYPES:
-        if kind not in kinds:
-            continue
-        version = 4 if kind == "A" else 6
-        for line, (_, groups, cn, _) in plans.items():
+    for line, (_, groups, cn, _) in plans.items():
+        for kind in RECORD_TYPES:
+            if kind not in kinds:
+                continue
+            version = 4 if kind == "A" else 6
             jobs_for_line = []
             for group in groups:
                 preferred = [network for network in group if network.version == version]
