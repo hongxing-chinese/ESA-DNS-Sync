@@ -1,0 +1,8 @@
+.env
+.venv/
+venv/
+__pycache__/
+.dns-sync.lock
+dns_records.json
+query_subnet.json
+run.log
