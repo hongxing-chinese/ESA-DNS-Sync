@@ -4,7 +4,6 @@ import argparse
 import json
 import os
 import sys
-import time
 from datetime import datetime
 from pathlib import Path
 from urllib.request import Request, urlopen
@@ -43,36 +42,49 @@ def notification_text(results, plans):
         yield f"{icons[status]} [{plans[line][0]}] {kind} {detail}"
 
 
-def notify(webhook, domain, target, results, plans):
+def notify(webhook, domain, plans, values, country_names):
     if not webhook:
         return False
-    counts = {status: sum(row[1] == status for row in results) for status in ("成功", "跳过", "失败")}
-    header = f"目标域名：{domain}\nCDN：{target}\n" + "，".join(f"{status} {n} 条" for status, n in counts.items())
-    details = list(notification_text(results, plans))
-    batches = [details[start:start + 35] for start in range(0, len(details), 35)] or [[]]
-    for index, batch in enumerate(batches, 1):
-        lines = [header, f"域名更新详情 {index}/{len(batches)}", *batch]
-        body = {"msg_type": "post", "content": {"post": {"zh_cn": {
-            "title": "ESA 边缘节点变更",
-            "content": [[{"tag": "text", "text": text}] for text in lines],
-        }}}}
-        for attempt in range(3):
-            try:
-                request = Request(webhook, data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-                                  headers={"Content-Type": "application/json"})
-                with urlopen(request, timeout=10) as response:
-                    result = json.load(response)
-                if result.get("code", result.get("StatusCode")) == 0:
-                    break
-                print(f"⚠️ 飞书响应状态 {result.get('code', result.get('StatusCode'))}")
-            except (OSError, ValueError) as exc:
-                print(f"⚠️ 飞书通知失败：{type(exc).__name__}")
-            if attempt < 2:
-                time.sleep(2 * (attempt + 1))
+    flags = {
+        name: "".join(chr(0x1F1E6 + ord(letter) - ord("A")) for letter in code)
+        for code, name in country_names.items() if code not in {"CN", "AQ"}
+    }
+    sections = {"默认线路": [], "境外大洲": [], "境外国家和地区": [], "境内省级运营商": []}
+    for line, (name, _, domestic, _) in plans.items():
+        if line in {"default_view", "Abroad"}:
+            section = "默认线路"
+        elif domestic:
+            section = "境内省级运营商"
+        elif name in flags:
+            section = "境外国家和地区"
+            name = f"{flags[name]} {name}"
         else:
+            section = "境外大洲"
+        counts = " · ".join(
+            f"{kind} {len(values[line, kind])}" for kind in ("A", "AAAA") if (line, kind) in values
+        )
+        sections[section].append(f"{name}  {counts}")
+    blocks = [f"目标域名：{domain}", "本轮查询 IP 数"]
+    blocks.extend("\n".join([section, *lines]) for section, lines in sections.items() if lines)
+    body = {"msg_type": "post", "content": {"post": {"zh_cn": {
+        "title": "ESA 边缘节点变更",
+        "content": [[{"tag": "text", "text": block}] for block in blocks],
+    }}}}
+    payload = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(payload) > 20_000:
+        print("⚠️ 飞书通知超过 20 KB")
+        return False
+    try:
+        request = Request(webhook, data=payload, headers={"Content-Type": "application/json"})
+        with urlopen(request, timeout=10) as response:
+            result = json.load(response)
+        code = result.get("code", result.get("StatusCode"))
+        if code != 0:
+            print(f"⚠️ 飞书响应状态 {code}")
             return False
-        if index < len(batches):
-            time.sleep(0.5)
+    except (OSError, ValueError) as exc:
+        print(f"⚠️ 飞书通知失败：{type(exc).__name__}")
+        return False
     print("📨 飞书通知发送成功")
     return True
 
@@ -110,7 +122,7 @@ def run(args):
     results = sync_records(client, zone_id, domain, ROOT / "dns_records.json", values)
     for detail in notification_text(results, plans):
         print(detail)
-    delivered = notify(os.getenv("FEISHU_WEBHOOK_URL_ESA"), domain, target, results, plans)
+    delivered = notify(os.getenv("FEISHU_WEBHOOK_URL_ESA"), domain, plans, values, samples[2])
     if args.cron and delivered:
         sys.stdout.flush()
         sys.stderr.flush()
