@@ -12,7 +12,7 @@ from urllib.request import Request, urlopen
 from dotenv import load_dotenv
 from filelock import FileLock, Timeout
 
-from geo_dns import build_plan, load_samples, resolve_plan
+from geo_dns import RECORD_TYPES, build_plan, load_samples, resolve_plan
 from huawei_dns import SDK_ERRORS, list_system_lines, normalized_name, sdk_client, sync_records
 
 ROOT = Path(__file__).resolve().parent
@@ -80,7 +80,7 @@ def notify(webhook, domain, target, results, plans):
 def run(args):
     load_dotenv(ROOT / ".env")
     target = normalized_name(required("TARGET_DOMAIN")).rstrip(".")
-    kinds = [kind for kind in ("A", "AAAA") if enabled(f"SYNC_{kind}")]
+    kinds = [kind for kind in RECORD_TYPES if enabled(f"SYNC_{kind}")]
     if not kinds:
         raise ValueError("请至少启用一种记录类型")
     workers = int(os.getenv("DOH_WORKERS", "12"))
@@ -89,14 +89,14 @@ def run(args):
     samples = load_samples(ROOT / "query_subnet.json", ROOT / "province_subnets.json")
     if args.dry_run:
         plans = build_plan(samples)
-        values = {} if args.plan_only else resolve_plan(plans, target, kinds, workers)
-        for line, (name, _, _, fallback) in plans.items():
-            suffix = f" · {fallback}" if fallback else ""
-            if args.plan_only:
+        if args.plan_only:
+            for line, (name, _, _, fallback) in plans.items():
+                suffix = f" · {fallback}" if fallback else ""
                 print(f"{line} {name}{suffix}")
-                continue
-            for kind in kinds:
-                addresses = values[line, kind]
+        else:
+            for (line, kind), addresses in resolve_plan(plans, target, kinds, workers).items():
+                name, _, _, fallback = plans[line]
+                suffix = f" · {fallback}" if fallback else ""
                 print(f"{line} {name} {kind} ({len(addresses)}) {', '.join(addresses) or '-'}{suffix}")
         return 0
 

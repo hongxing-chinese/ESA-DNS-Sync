@@ -4,7 +4,7 @@ import json
 import threading
 import time
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from ipaddress import ip_address, ip_network
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -23,11 +23,15 @@ PROVINCES = {
     "西南": dict(重庆="Chongqing", 四川="Sichuan", 贵州="Guizhou", 云南="Yunnan", 西藏="Xizang"),
 }
 PROVINCE_IDS = {province: code for group in PROVINCES.values() for province, code in group.items()}
-CARRIERS = dict(电信="Dianxin", 移动="Yidong", 联通="Liantong")
+CARRIERS = dict(电信="Dianxin", 联通="Liantong", 移动="Yidong")
+MUNICIPALITIES = ("北京", "天津", "上海", "重庆")
+PROVINCE_ORDER = tuple(province for province in PROVINCE_IDS if province not in MUNICIPALITIES) + MUNICIPALITIES
+RECORD_TYPES = ("AAAA", "A")
 CONTINENTS = {
-    "AP": "亚太地区", "OA": "大洋洲", "AF": "非洲", "LA": "南美洲",
-    "NA": "北美洲", "EU": "欧洲", "ANTARCTICA": "南极洲",
+    "ANTARCTICA": "南极洲", "AF": "非洲", "OA": "大洋洲", "EU": "欧洲",
+    "LA": "南美洲", "NA": "北美洲", "AP": "亚太地区",
 }
+CONTINENT_ORDER = {continent: index for index, continent in enumerate(CONTINENTS)}
 COUNTRY_GROUPS = {
     "AP": "HK TW MO JP SG IL IN KR PH", "OA": "AU NZ", "AF": "ZA EG",
     "LA": "BR CL AR", "NA": "US CA", "EU": "DE GB NL TR", "ANTARCTICA": "AQ",
@@ -37,7 +41,8 @@ COUNTRY_CONTINENT = {country: group for group, countries in COUNTRY_GROUPS.items
 CONTINENT_SEEDS = {
     "AP": ("116.14.0.0/24",), "OA": ("120.144.0.0/24",), "AF": ("105.232.0.0/24",),
     "LA": ("177.100.0.0/24",), "NA": ("71.212.0.0/24",), "EU": ("80.146.0.0/24",),
-    "ANTARCTICA": ("23.154.160.0/24", "2604:17c0::/56"),
+    # AQ-registered reference prefixes for ECS simulation.
+    "ANTARCTICA": ("23.154.160.0/24", "2604:17c0:1000::/56"),
 }
 PROVIDERS = {
     "腾讯": "https://doh.pub/dns-query",
@@ -48,6 +53,10 @@ DOMESTIC_CHAIN = ("腾讯", "阿里", "Google")
 FOREIGN_CHAIN = ("Google", "腾讯", "阿里")
 FIELDS = {"ip", "country_code", "country", "province", "carrier", "subnet"}
 MAX_RECORDS = 50
+
+
+def country_order(code, continent):
+    return CONTINENT_ORDER.get(continent, len(CONTINENTS)), code
 
 
 def load_samples(path, supplement_path=None):
@@ -123,10 +132,6 @@ def build_plan(samples, system_lines=None):
 
     add("default_view", "全网默认", list(domestic.values()), True)
     add("Abroad", "境外默认", list(foreign.values()), False)
-    for province, province_id in PROVINCE_IDS.items():
-        for carrier, carrier_id in CARRIERS.items():
-            networks = domestic.get((province, carrier), {})
-            add(f"{carrier_id}_{province_id}", f"{province}{carrier}", [networks], True)
 
     antarctica = "ANTARCTICA"
     if catalog is not None:
@@ -135,6 +140,7 @@ def build_plan(samples, system_lines=None):
             antarctica,
         )
     countries_by_continent = defaultdict(list)
+    country_lines = []
     for code, networks in foreign.items():
         line_id = code
         if catalog is not None and (line_id not in catalog or line_id in CONTINENTS):
@@ -157,7 +163,7 @@ def build_plan(samples, system_lines=None):
         else:
             print(f"⚠️ 无法确定 {names[code]} ({code}) 的华为云大洲线路")
         if code != "AQ":
-            add(line_id or f"未确认-{code}", names[code], [networks], False)
+            country_lines.append((country_order(code, region), line_id or f"未确认-{code}", names[code], networks))
     for continent, name in CONTINENTS.items():
         groups = countries_by_continent[continent]
         fallback = ""
@@ -165,6 +171,12 @@ def build_plan(samples, system_lines=None):
             groups = [{ip_network(value): None for value in CONTINENT_SEEDS[continent]}]
             fallback = "模拟 " + ", ".join(CONTINENT_SEEDS[continent])
         add(antarctica if continent == "ANTARCTICA" else continent, name, groups, False, fallback)
+    for _, line, name, networks in sorted(country_lines):
+        add(line, name, [networks], False)
+    for province in PROVINCE_ORDER:
+        for carrier, carrier_id in CARRIERS.items():
+            networks = domestic.get((province, carrier), {})
+            add(f"{carrier_id}_{PROVINCE_IDS[province]}", f"{province}{carrier}", [networks], True)
     return plans
 
 
@@ -237,25 +249,37 @@ class DoHResolver:
                 reasons.append(f"{provider} HTTP {exc.code}")
             except (OSError, ValueError, DNSError) as exc:
                 reasons.append(f"{provider} {type(exc).__name__}")
-        print(f"⚠️ {network} {kind}：{'，'.join(reasons)}")
+        print(f"⚠️ {network} {kind}：{'，'.join(reasons)}", flush=True)
         return []
 
 
 def resolve_plan(plans, domain, kinds, workers):
     grouped_jobs = {}
-    for line, (_, groups, cn, _) in plans.items():
-        for kind in kinds:
-            version = 4 if kind == "A" else 6
+    for kind in RECORD_TYPES:
+        if kind not in kinds:
+            continue
+        version = 4 if kind == "A" else 6
+        for line, (_, groups, cn, _) in plans.items():
             jobs_for_line = []
             for group in groups:
                 preferred = [network for network in group if network.version == version]
                 jobs_for_line.append([(network, kind, cn) for network in (preferred or group)])
             grouped_jobs[line, kind] = jobs_for_line
     jobs = dict.fromkeys(job for groups in grouped_jobs.values() for group in groups for job in group)
-    print(f"📡 {domain}：{len(jobs)} 个不同的 ECS 查询，{len(plans)} 条线路")
+    print(f"📡 {domain}：{len(jobs)} 个不同的 ECS 查询，{len(plans)} 条线路", flush=True)
     resolver = DoHResolver(domain)
+    results = {}
+    successful = 0
+    last_progress = time.monotonic()
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        results = dict(zip(jobs, pool.map(resolver.query, jobs)))
+        pending = {pool.submit(resolver.query, job): job for job in jobs}
+        for completed, future in enumerate(as_completed(pending), 1):
+            addresses = future.result()
+            results[pending[future]] = addresses
+            successful += bool(addresses)
+            if completed in {1, len(jobs)} or time.monotonic() - last_progress >= 10:
+                print(f"📊 ECS 查询 {completed}/{len(jobs)}，有可用地址 {successful}", flush=True)
+                last_progress = time.monotonic()
     return {
         key: round_robin(round_robin(results[job] for job in group) for group in groups)
         for key, groups in grouped_jobs.items()
