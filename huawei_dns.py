@@ -16,6 +16,10 @@ from huaweicloudsdkdns.v2 import (
 from huaweicloudsdkdns.v2.region.dns_region import DnsRegion
 
 SDK_ERRORS = (SdkException,)
+INITIAL_ADDRESSES = {
+    "A": "1.1.1.1",
+    "AAAA": "2606:4700:4700::1112",
+}
 
 
 def sdk_client(ak, sk, region):
@@ -121,21 +125,22 @@ def sync_records(client, zone_id, domain, manifest_path, values):
             continue
         if record is not None:
             ids[key] = record.id
-        if not addresses:
+        if record is not None and not addresses:
             results.append((key, "跳过", [], "无可用 CDN 地址"))
             continue
         try:
             if record is None:
+                initial_addresses = addresses or [INITIAL_ADDRESSES[kind]]
                 created = client.create_record_set_with_line(CreateRecordSetWithLineRequest(
                     zone_id=zone_id,
                     body=CreateRecordSetWithLineRequestBody(
-                        name=domain, line=line, type=kind, records=addresses, ttl=300,
+                        name=domain, line=line, type=kind, records=initial_addresses, ttl=300,
                     ),
                 ))
                 if not created.id:
                     raise ValueError("华为云未返回记录集 ID")
                 ids[key] = created.id
-                results.append((key, "成功", addresses, "创建"))
+                results.append((key, "成功", initial_addresses, "创建" if addresses else "创建占位记录"))
             elif set(record.records or []) == set(addresses):
                 results.append((key, "跳过", addresses, "地址相同"))
             else:
@@ -147,9 +152,12 @@ def sync_records(client, zone_id, domain, manifest_path, values):
         except (SdkException, ValueError) as exc:
             error = getattr(exc, "error_code", None) or type(exc).__name__
             results.append((key, "失败", [], str(error)))
-    if manifest is None and ids and len(ids) == len(values):
+    if manifest is None and ids:
         write_manifest(manifest_path, zone_id, domain, ids)
-        print("✅ 初始化完成，已写入 dns_records.json")
+        if len(ids) == len(values):
+            print("✅ 初始化完成，已写入 dns_records.json")
+        else:
+            print(f"⚠️ 已将 {len(ids)}/{len(values)} 条记录集写入 dns_records.json，后续仅更新已建档记录")
     elif manifest is None:
-        print(f"⚠️ 初始化未齐全：{len(ids)}/{len(values)} 条已存在，下次继续补建缺项")
+        print("⚠️ 没有取得任何记录集 ID，未写入 dns_records.json")
     return results
