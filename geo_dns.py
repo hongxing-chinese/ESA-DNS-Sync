@@ -198,13 +198,14 @@ def round_robin(groups, limit=MAX_RECORDS):
 
 
 class DoHResolver:
-    def __init__(self, domain):
+    def __init__(self, domain, validation):
         self.domain = domain
+        self.validation = validation
         self.locks = {provider: threading.Lock() for provider in PROVIDERS}
         self.next_request = dict.fromkeys(PROVIDERS, 0.0)
         self.rate_limited_until = dict.fromkeys(PROVIDERS, 0.0)
 
-    def query(self, job):
+    def query(self, job, policies, all_providers=False):
         network, kind, domestic = job
         question = DNSRecord.question(self.domain, kind)
         question.header.id = 0
@@ -212,6 +213,7 @@ class DoHResolver:
         packet = question.pack()
         chain = DOMESTIC_CHAIN if domestic else FOREIGN_CHAIN
         reasons = []
+        accepted = {}
         for provider in chain:
             try:
                 with self.locks[provider]:
@@ -238,8 +240,18 @@ class DoHResolver:
                         and (address := ip_address(str(rr.rdata))).is_global and not address.is_multicast
                     ))
                     if result:
-                        return result
-                    reasons.append(f"{provider} 无{kind}")
+                        for policy in policies if all_providers else policies - accepted.keys():
+                            matches = result if policy is None else [
+                                address for address in result if self.validation.matches(address, policy)
+                            ]
+                            if matches:
+                                accepted.setdefault(policy, []).extend(matches)
+                        if not all_providers and accepted.keys() == policies:
+                            return accepted
+                        if accepted.keys() != policies:
+                            reasons.append(f"{provider} 运营商 CIDR 无匹配")
+                    else:
+                        reasons.append(f"{provider} 无{kind}")
                 else:
                     reasons.append(f"{provider} ECS或DNS应答无效")
             except HTTPError as exc:
@@ -249,13 +261,19 @@ class DoHResolver:
                 reasons.append(f"{provider} HTTP {exc.code}")
             except (OSError, ValueError, DNSError) as exc:
                 reasons.append(f"{provider} {type(exc).__name__}")
-        print(f"⚠️ {network} {kind}：{'，'.join(reasons)}", flush=True)
-        return []
+        if accepted.keys() != policies:
+            print(f"⚠️ {network} {kind}：{'，'.join(reasons)}", flush=True)
+        return accepted
 
 
-def resolve_plan(plans, domain, kinds, workers):
+def resolve_plan(plans, domain, kinds, workers, validation):
     grouped_jobs = {}
+    line_policies = {}
+    jobs = defaultdict(set)
     for line, (_, groups, cn, _) in plans.items():
+        carrier = line.partition("_")[0]
+        policy = carrier if cn and carrier in CARRIERS.values() else None
+        line_policies[line] = policy
         for kind in RECORD_TYPES:
             if kind not in kinds:
                 continue
@@ -263,16 +281,25 @@ def resolve_plan(plans, domain, kinds, workers):
             jobs_for_line = []
             for group in groups:
                 preferred = [network for network in group if network.version == version]
-                jobs_for_line.append([(network, kind, cn) for network in (preferred or group)])
+                group_jobs = [(network, kind, cn) for network in (preferred or group)]
+                for job in group_jobs:
+                    jobs[job].add(policy)
+                jobs_for_line.append(group_jobs)
             grouped_jobs[line, kind] = jobs_for_line
-    jobs = dict.fromkeys(job for groups in grouped_jobs.values() for group in groups for job in group)
     print(f"📡 {domain}：{len(jobs)} 个不同的 ECS 查询，{len(plans)} 条线路", flush=True)
-    resolver = DoHResolver(domain)
+    resolver = DoHResolver(domain, validation)
     results = {}
     successful = 0
     last_progress = time.monotonic()
+
+    def collect(key):
+        return round_robin(
+            round_robin(results[job].get(line_policies[key[0]], []) for job in group)
+            for group in grouped_jobs[key]
+        )
+
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        pending = {pool.submit(resolver.query, job): job for job in jobs}
+        pending = {pool.submit(resolver.query, job, policies): job for job, policies in jobs.items()}
         for completed, future in enumerate(as_completed(pending), 1):
             addresses = future.result()
             results[pending[future]] = addresses
@@ -280,7 +307,23 @@ def resolve_plan(plans, domain, kinds, workers):
             if completed in {1, len(jobs)} or time.monotonic() - last_progress >= 10:
                 print(f"📊 ECS 查询 {completed}/{len(jobs)}，有可用地址 {successful}", flush=True)
                 last_progress = time.monotonic()
-    return {
-        key: round_robin(round_robin(results[job] for job in group) for group in groups)
-        for key, groups in grouped_jobs.items()
-    }
+        values = {key: collect(key) for key in grouped_jobs}
+        for attempt in (1, 2):
+            missing = [key for key, addresses in values.items() if not addresses and line_policies[key[0]]]
+            if not missing:
+                break
+            retries = defaultdict(set)
+            for key in missing:
+                for group in grouped_jobs[key]:
+                    for job in group:
+                        retries[job].add(line_policies[key[0]])
+            if not retries:
+                break
+            print(f"🔁 运营商线路补查 {attempt}/2：{len(missing)} 条记录，查询全部 DoH", flush=True)
+            pending = {pool.submit(resolver.query, job, policies, True): job for job, policies in retries.items()}
+            for future in as_completed(pending):
+                results[pending[future]].update(future.result())
+            for key in missing:
+                values[key] = collect(key)
+    failures = {key for key, addresses in values.items() if not addresses and line_policies[key[0]]}
+    return values, failures

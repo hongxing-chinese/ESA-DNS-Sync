@@ -13,6 +13,7 @@ from filelock import FileLock, Timeout
 
 from geo_dns import CARRIERS, PROVINCE_IDS, RECORD_TYPES, build_plan, load_samples, resolve_plan
 from huawei_dns import SDK_ERRORS, list_system_lines, normalized_name, sdk_client, sync_records
+from operator_networks import download_operator_networks
 
 ROOT = Path(__file__).resolve().parent
 
@@ -130,10 +131,14 @@ def run(args):
                 suffix = f" · {fallback}" if fallback else ""
                 print(f"{line} {name}{suffix}")
         else:
-            for (line, kind), addresses in resolve_plan(plans, target, kinds, workers).items():
+            results, failures = resolve_plan(plans, target, kinds, workers, download_operator_networks())
+            for (line, kind), addresses in results.items():
                 name, _, _, fallback = plans[line]
                 suffix = f" · {fallback}" if fallback else ""
+                if (line, kind) in failures:
+                    suffix += " · 失败：无符合运营商网段的地址"
                 print(f"{line} {name} {kind} ({len(addresses)}) {', '.join(addresses) or '-'}{suffix}")
+            return int(bool(failures))
         return 0
 
     domain = normalized_name(required("HUAWEI_DOMAIN_NAME"))
@@ -142,8 +147,8 @@ def run(args):
     plans = build_plan(samples, list_system_lines(client))
     if not {"default_view", "Abroad"} <= plans.keys():
         raise ValueError("华为云未返回全网默认或境外默认线路")
-    values = resolve_plan(plans, target, kinds, workers)
-    results = sync_records(client, zone_id, domain, ROOT / "dns_records.json", values)
+    values, failures = resolve_plan(plans, target, kinds, workers, download_operator_networks())
+    results = sync_records(client, zone_id, domain, ROOT / "dns_records.json", values, failures)
     for detail in notification_text(results, plans):
         print(detail)
     delivered = notify(os.getenv("FEISHU_WEBHOOK_URL_ESA"), domain, plans, values, samples[2])

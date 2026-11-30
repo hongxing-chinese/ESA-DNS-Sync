@@ -106,7 +106,7 @@ def write_manifest(path, zone_id, domain, ids):
             temporary.unlink(missing_ok=True)
 
 
-def sync_records(client, zone_id, domain, manifest_path, values):
+def sync_records(client, zone_id, domain, manifest_path, values, failures=()):
     """Only call Create while the manifest is absent. Resume by re-listing the zone."""
     zone = client.show_public_zone(ShowPublicZoneRequest(zone_id=zone_id))
     if normalized_name(zone.name) != domain:
@@ -118,6 +118,11 @@ def sync_records(client, zone_id, domain, manifest_path, values):
     for key, addresses in values.items():
         line, kind = key
         record = existing.get(key)
+        if key in failures:
+            if manifest is None and record is not None:
+                ids[key] = record.id
+            results.append((key, "失败", [], "没有通过运营商 CIDR 校验的 CDN 地址"))
+            continue
         if manifest is not None and (
             key not in manifest or record is None or record.id != manifest[key]
         ):
