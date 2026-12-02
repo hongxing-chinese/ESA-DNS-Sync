@@ -42,6 +42,9 @@ FIELDS = {"ip", "country_code", "country", "province", "carrier", "subnet"}
 MAX_RECORDS = 50
 MAX_PROVINCE_RECORDS = 10
 MIN_LOCAL_ADDRESSES = 3
+DEFAULT_PROVINCES = ("北京", "上海", "广东")
+MAX_DEFAULT_GROUP_RECORDS = 2
+MAX_DEFAULT_RECORDS = 18
 
 
 def load_samples(path, supplement_path=None):
@@ -218,6 +221,54 @@ def resolve_cloudflare(domain, kind):
     ))[:MAX_RECORDS]
 
 
+def select_default_addresses(domestic, kind, provinces):
+    candidates = {
+        carrier: round_robin(
+            (domestic[province, carrier, kind] for province in PROVINCE_ORDER), limit=None,
+        )
+        for carrier in CARRIERS
+    }
+    if kind == "A":
+        groups = {
+            f"{province}{carrier}": [
+                address for address in addresses if provinces.matches(address, province)
+            ]
+            for province in DEFAULT_PROVINCES for carrier, addresses in candidates.items()
+        }
+    else:
+        groups = candidates
+
+    assigned = {}
+
+    def reserve(group, visited):
+        for address in groups[group]:
+            if address in visited:
+                continue
+            visited.add(address)
+            # A shared address can change groups if its current group has another choice.
+            if address not in assigned or reserve(assigned[address], visited):
+                assigned[address] = group
+                return True
+        return False
+
+    missing = [group for group in groups if not reserve(group, set())]
+    if missing:
+        return [], missing
+
+    first_choices = {group: address for address, group in assigned.items()}
+    result = [first_choices[group] for group in groups]
+    selected = set(result)
+    for _ in range(1, MAX_DEFAULT_GROUP_RECORDS):
+        for addresses in groups.values():
+            if len(result) >= MAX_DEFAULT_RECORDS:
+                return result, []
+            choice = next((address for address in addresses if address not in selected), None)
+            if choice is not None:
+                selected.add(choice)
+                result.append(choice)
+    return result, []
+
+
 def resolve_plan(samples, domain, overseas_domain, kinds, workers, operators, provinces):
     province_coverage = {
         (province, kind): kind == "AAAA" or any(
@@ -291,20 +342,10 @@ def resolve_plan(samples, domain, overseas_domain, kinds, workers, operators, pr
 
     values, failures = {}, {}
     for kind in kinds:
-        selected, missing = {}, []
-        for province in PROVINCE_ORDER:
-            candidates = round_robin((domestic[province, carrier, kind] for carrier in CARRIERS), limit=None)
-            if not candidates:
-                missing.append(province)
-                continue
-            if kind == "A":
-                candidates.sort(key=lambda address: provinces.preference(address, province))
-            choice = next((address for address in candidates if address not in selected), candidates[0])
-            selected[choice] = None
         key = "default_view", kind
-        values[key] = list(selected) if not missing else []
+        values[key], missing = select_default_addresses(domestic, kind, provinces)
         if missing:
-            failures[key] = f"以下省级采样组缺少合格地址：{'、'.join(missing)}"
+            failures[key] = f"全网默认线路以下分组缺少可用的独立地址：{'、'.join(missing)}"
     for kind, addresses in abroad.items():
         key = "Abroad", kind
         values[key] = addresses
