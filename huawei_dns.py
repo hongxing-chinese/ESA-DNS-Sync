@@ -9,17 +9,14 @@ from tempfile import NamedTemporaryFile
 from huaweicloudsdkcore.auth.credentials import BasicCredentials
 from huaweicloudsdkcore.exceptions.exceptions import SdkException
 from huaweicloudsdkdns.v2 import (
-    CreateRecordSetWithLineRequest, CreateRecordSetWithLineRequestBody, DnsClient,
+    CreateRecordSetWithLineRequest, CreateRecordSetWithLineRequestBody, DeleteRecordSetsRequest, DnsClient,
     ListSystemLinesRequest, ShowPublicZoneRequest, ShowRecordSetByZoneRequest,
     UpdateRecordSetsReq, UpdateRecordSetsRequest,
 )
 from huaweicloudsdkdns.v2.region.dns_region import DnsRegion
 
 SDK_ERRORS = (SdkException,)
-INITIAL_ADDRESSES = {
-    "A": "1.1.1.1",
-    "AAAA": "2606:4700:4700::1112",
-}
+OVERSEAS_REGION_IDS = {"ANTARCTICA", "AF", "OA", "EU", "LA", "NA", "AP"}
 
 
 def sdk_client(ak, sk, region):
@@ -45,6 +42,23 @@ def list_system_lines(client):
         lines.extend(page)
         if len(page) < 500:
             return lines
+
+
+def legacy_overseas_lines(system_lines):
+    retired = OVERSEAS_REGION_IDS | {
+        line.id for line in system_lines if line.name.startswith("南极洲")
+    }
+    parents = {line.id: line.father_id for line in system_lines}
+    for line in system_lines:
+        parent = line.father_id
+        visited = set()
+        while parent and parent not in visited:
+            if parent in retired or parent == "Abroad":
+                retired.add(line.id)
+                break
+            visited.add(parent)
+            parent = parents.get(parent)
+    return retired - {"Abroad", "default_view"}
 
 
 def list_records(client, zone_id, domain):
@@ -106,14 +120,14 @@ def write_manifest(path, zone_id, domain, ids):
             temporary.unlink(missing_ok=True)
 
 
-def sync_records(client, zone_id, domain, manifest_path, values, failures=()):
-    """Only call Create while the manifest is absent. Resume by re-listing the zone."""
+def sync_records(client, zone_id, domain, manifest_path, values, failures, retired_lines=()):
+    """Reconcile active records and retire overseas records after their replacement is ready."""
     zone = client.show_public_zone(ShowPublicZoneRequest(zone_id=zone_id))
     if normalized_name(zone.name) != domain:
         raise ValueError("配置的目标域名与 zone_id 对应的公网根域名不同")
     manifest = read_manifest(manifest_path, zone_id, domain)
     existing = list_records(client, zone_id, domain)
-    ids = {}
+    ids = dict(manifest or {})
     results = []
     for key, addresses in values.items():
         line, kind = key
@@ -121,31 +135,30 @@ def sync_records(client, zone_id, domain, manifest_path, values, failures=()):
         if key in failures:
             if manifest is None and record is not None:
                 ids[key] = record.id
-            results.append((key, "失败", [], "没有通过运营商 CIDR 校验的 CDN 地址"))
+            results.append((key, "失败", [], failures[key]))
+            continue
+        if not addresses:
+            results.append((key, "失败", [], "无可用 CDN 地址"))
             continue
         if manifest is not None and (
-            key not in manifest or record is None or record.id != manifest[key]
+            (record.id if record is not None else None) != manifest.get(key)
         ):
             results.append((key, "失败", [], "记录集未建档或云端 ID 不匹配"))
             continue
         if record is not None:
             ids[key] = record.id
-        if record is not None and not addresses:
-            results.append((key, "跳过", [], "无可用 CDN 地址"))
-            continue
         try:
             if record is None:
-                initial_addresses = addresses or [INITIAL_ADDRESSES[kind]]
                 created = client.create_record_set_with_line(CreateRecordSetWithLineRequest(
                     zone_id=zone_id,
                     body=CreateRecordSetWithLineRequestBody(
-                        name=domain, line=line, type=kind, records=initial_addresses, ttl=300,
+                        name=domain, line=line, type=kind, records=addresses, ttl=300,
                     ),
                 ))
                 if not created.id:
                     raise ValueError("华为云未返回记录集 ID")
                 ids[key] = created.id
-                results.append((key, "成功", initial_addresses, "创建" if addresses else "创建占位记录"))
+                results.append((key, "成功", addresses, "创建"))
             elif set(record.records or []) == set(addresses):
                 results.append((key, "跳过", addresses, "地址相同"))
             else:
@@ -157,12 +170,24 @@ def sync_records(client, zone_id, domain, manifest_path, values, failures=()):
         except (SdkException, ValueError) as exc:
             error = getattr(exc, "error_code", None) or type(exc).__name__
             results.append((key, "失败", [], str(error)))
-    if manifest is None and ids:
+    ready = {kind for (line, kind), status, _, _ in results if line == "Abroad" and status != "失败"}
+    for key in sorted(existing.keys() | ids.keys()):
+        line, kind = key
+        if key in values or line not in retired_lines or kind not in ready:
+            continue
+        record = existing.get(key)
+        if record is not None:
+            try:
+                client.delete_record_sets(DeleteRecordSetsRequest(zone_id=zone_id, recordset_id=record.id))
+            except SdkException as exc:
+                error = getattr(exc, "error_code", None) or type(exc).__name__
+                results.append((key, "失败", [], f"删除旧境外记录集失败：{error}"))
+                continue
+            results.append((key, "成功", [], "删除旧境外记录集"))
+        ids.pop(key, None)
+    if ids and ids != manifest:
         write_manifest(manifest_path, zone_id, domain, ids)
-        if len(ids) == len(values):
-            print("✅ 初始化完成，已写入 dns_records.json")
-        else:
-            print(f"⚠️ 已将 {len(ids)}/{len(values)} 条记录集写入 dns_records.json，后续仅更新已建档记录")
+        print(f"✅ 已将 {len(ids)} 条记录集写入 dns_records.json")
     elif manifest is None:
         print("⚠️ 没有取得任何记录集 ID，未写入 dns_records.json")
     return results

@@ -9,8 +9,8 @@ BASE_URL = "https://gaoyifan.github.io/china-operator-ip/"
 FILES = {"Dianxin": "chinanet46.txt", "Liantong": "unicom46.txt", "Yidong": "cmcc46.txt"}
 
 
-class OperatorNetworks:
-    def __init__(self, lists):
+class NetworkRanges:
+    def __init__(self, lists, *, require_dual_stack=False):
         self.ranges = {}
         for carrier, content in lists.items():
             networks = {4: [], 6: []}
@@ -23,7 +23,7 @@ class OperatorNetworks:
                     raise ValueError(f"{carrier} 列表含有过宽网段 {value}")
                 networks[network.version].append(network)
             for family, entries in networks.items():
-                if not entries:
+                if require_dual_stack and not entries:
                     raise ValueError(f"{carrier} 列表缺少 IPv{family} 网段")
                 merged = list(collapse_addresses(entries))
                 self.ranges[carrier, family] = (
@@ -31,12 +31,17 @@ class OperatorNetworks:
                     [int(net.broadcast_address) for net in merged],
                 )
 
-    def matches(self, address, carrier):
+    def matches(self, address, group):
         ip = ip_address(address)
-        starts, ends = self.ranges[carrier, ip.version]
+        starts, ends = self.ranges[group, ip.version]
         value = int(ip)
         index = bisect_right(starts, value) - 1
         return index >= 0 and value <= ends[index]
+
+
+class OperatorNetworks(NetworkRanges):
+    def __init__(self, lists):
+        super().__init__(lists, require_dual_stack=True)
 
 
 def download_operator_networks():

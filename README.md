@@ -1,24 +1,24 @@
 # ESA-DNS-Sync
 
-通过 EDNS Client Subnet（ECS）查询阿里云 ESA 的 CDN 地址，并同步到华为云公网根域名的 GeoDNS 记录。
+查询中国大陆的阿里云 ESA 节点与 Cloudflare 的境外 Anycast 地址，并同步到华为云公网根域名的 GeoDNS 记录。
 
 ## 原理
 
-从 `query_subnet.json` 读取来源网段，向公共 DoH 提交带 ECS 的 DNS 查询。境内依次使用腾讯云、阿里云、Google，境外依次使用 Google、腾讯云、阿里云。解析器不可达、应答无目标地址或 ECS 不匹配时切换到下一家。每条线路轮询合并并去重，单条记录集最多保留 50 个地址。
+境内从 `query_subnet.json` 读取中国大陆来源网段，对 `TARGET_DOMAIN` 依次使用腾讯云、阿里云、Google 的 DoH 执行 ECS 查询。境外使用系统 DNS 解析 `CLOUDFLARE_TARGET_DOMAIN` 的 A/AAAA，无需设置 ECS。境外默认每个记录集最多保留 50 个地址，境内省级线路每个 A 或 AAAA 记录集最多保留 10 个地址。
 
-正式同步和 `--dry-run` 启动时下载 [运营商双栈 CIDR 列表](https://github.com/gaoyifan/china-operator-ip)。境内省级线路仅保留落在对应运营商网段内的地址。首轮没有合格地址时，针对缺项补查最多两轮，每轮使用腾讯、阿里和 Google。仍为空则标记为失败。
+每次正式同步和 `--dry-run` 都下载最新的[运营商双栈 CIDR 列表](https://github.com/gaoyifan/china-operator-ip)。启用 A 同步时还会下载 [iplist 省级 CIDR 列表](https://github.com/metowolf/iplist/blob/master/docs/cncity.md)。境内 A 应答先校验运营商，再校验 IP 是否位于本省或允许的最多三个周边省份。周边范围由 `province_networks.py` 定义，例如海南允许广东、广西、湖南。境内 AAAA 仅校验运营商归属。首轮没有合格地址时，使用全部 DoH 补查本地样本，A 的第二轮补查还会加入允许的周边省份同运营商样本。
+
+每个省级 A 记录集先去重。若本省合格地址达到 3 个，只保留本省地址。否则先选本省地址，再按周边省份的优先顺序补足到最多 10 个。
 
 ## 线路层级
 
 | 层级 | 线路 | 节点来源 |
 | --- | --- | --- |
-| 全网默认 | `default_view` | 全部中国大陆采样组 |
-| 境外默认 | `Abroad` | 全部非 CN 采样组 |
-| 境外大洲 | 亚太、大洋洲、非洲、南美洲、北美洲、欧洲、南极洲 | 各大洲所含国家或地区 |
-| 境外国家或地区 | 华为云系统线路支持的国家或地区 | 对应国家或地区 |
+| 全网默认 | `default_view` | 从大陆 31 个省级行政区各选 1 个合格地址，去重后每个记录集最多 31 个 |
+| 境外默认 | `Abroad` | Cloudflare 代理主机名的 Anycast 地址 |
 | 境内省级 | 中国大陆 31 个省级行政区 × 电信、移动、联通 | 对应省份及运营商 |
 
-缺少境内样本时，从 [iplist](https://github.com/metowolf/iplist) 的省份与运营商网段交集中选取该组合的前缀。没有采样国家的大洲使用该洲的补充前缀。
+全网默认 A 优先选择各省内的地址，AAAA 从各省的 ECS 查询结果中选取通过运营商校验的地址。两种记录都尽量为各省选择不同的地址。任一省缺少合格地址时，本轮保留对应类型的全网默认记录。部分省级采样组使用仓库内 `province_subnets.json` 的补充前缀。
 
 ## IPv4 / IPv6 策略
 
@@ -27,7 +27,7 @@
 | A | 开启 | 优先使用同组 IPv4 网段 |
 | AAAA | 开启 | 优先使用同组 IPv6 网段 |
 
-组内缺少对应地址族时，使用同一组另一地址族的 ECS 查询。查询为空时，已有记录集保留原值。
+组内缺少对应地址族的样本时，使用同一组另一地址族的 ECS。没有合格结果时，已有记录集保留原值，未创建的记录集等后续查询成功后再建。Cloudflare AAAA 独立查询和同步。
 
 ## 安装与配置
 
@@ -39,9 +39,9 @@ python3 -m venv .venv
 cp .env.example .env
 ```
 
-在 `.env` 填写华为云 AK/SK、DNS 服务区域、根域名、`zone_id`、ESA CDN 查询域名及飞书 Webhook。使用 `SYNC_A` 和 `SYNC_AAAA` 控制同步类型。
+在 `.env` 填写华为云 AK/SK、DNS 服务区域、根域名、`zone_id`、`TARGET_DOMAIN`、`CLOUDFLARE_TARGET_DOMAIN` 和飞书 Webhook。两个查询主机名应互不相同，并与写入的根域名区分。Cloudflare 查询主机名须开启代理，Cloudflare 还须能为实际访问的根域名处理 HTTP Host 与 HTTPS SNI。使用 `SYNC_A` 和 `SYNC_AAAA` 控制同步类型。
 
-将 `query_subnet.json` 放在项目根目录。每条包含来源 `ip`、两位大写 `country_code`、中文 `country`、中文 `province`、中文 `carrier` 和 CIDR `subnet`。境外样本的 `province` 和 `carrier` 留空。
+将 `query_subnet.json` 放在项目根目录。每条包含来源 `ip`、固定为 `CN` 的 `country_code`、中文 `country`、中文 `province`、中文 `carrier` 和 CIDR `subnet`。该文件由各部署本地维护，升级时需从部署副本中移除所有 `country_code` 非 `CN` 的样本。
 
 ## 部署
 
@@ -51,9 +51,9 @@ cp .env.example .env
 .venv/bin/python update_esa_dns.py
 ```
 
-首次同步复用匹配的云端记录集并创建缺项。境内运营商校验失败的记录集不写入。其他缺项没有可用地址时，A 使用 `1.1.1.1`，AAAA 使用 `2606:4700:4700::1112` 占位。取得的 ID 会写入 `dns_records.json`。后续只更新已登记的记录集，查到可用地址后会替换占位地址。
+首次同步复用匹配的云端记录集并创建有合格地址的缺项。取得的 ID 写入 `dns_records.json`，后续会检查云端记录 ID 是否与登记一致。某个类型的境外默认记录确认使用 Cloudflare 地址后，程序删除同一根域名下、同类型的旧境外大洲与国家或地区记录集，并清理对应登记。
 
-依次处理全网默认、境外默认、大洲、国家或地区、境内省级线路。每条线路先处理 AAAA，再处理 A。大洲顺序为南极洲、非洲、大洋洲、欧洲、南美洲、北美洲、亚太。国内先处理各省和自治区，再处理直辖市，同一地区依次处理电信、联通、移动。网段文件依次排列境内省级运营商、境外国家或地区和大洲参考网段。
+依次处理全网默认、境外默认和境内省级线路。每条线路先处理 AAAA，再处理 A，同一省级地区依次处理电信、联通、移动。
 
 使用 `crontab -e` 添加定时任务，目录按实际部署位置填写：
 
@@ -63,6 +63,6 @@ cp .env.example .env
 
 ## 注意事项
 
-- 华为云根域名与 `zone_id` 须对应同一公网区域，账号须具备域名和记录集的读取、创建及更新权限。
+- 华为云根域名与 `zone_id` 须对应同一公网区域，账号须具备域名与记录集的读取、创建、更新和删除权限。
 - 线路以华为云系统线路为准。需要补建缺项或增加线路时，可备份并移走现有 `dns_records.json`，再运行一次正式同步。程序会复用已存在的匹配记录集。
 - 飞书通知以表格卡片汇总各线路的 A 和 AAAA 地址数量。通知发送成功后，定时任务清空 `run.log`。
