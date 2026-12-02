@@ -12,7 +12,9 @@ from dotenv import load_dotenv
 from filelock import FileLock, Timeout
 
 from geo_dns import CARRIERS, PROVINCE_IDS, RECORD_TYPES, build_plan, load_samples, resolve_plan
-from huawei_dns import SDK_ERRORS, legacy_overseas_lines, list_system_lines, normalized_name, sdk_client, sync_records
+from huawei_dns import (
+    SDK_ERRORS, HuaweiRateLimitRetry, legacy_overseas_lines, list_system_lines, normalized_name, sdk_client, sync_records,
+)
 from operator_networks import download_operator_networks
 from province_networks import download_province_networks
 
@@ -131,7 +133,8 @@ def run(args):
             raise ValueError("查询主机名必须与写入的根域名不同")
         zone_id = required("HUAWEI_ZONE_ID")
         client = sdk_client(required("HUAWEI_AK"), required("HUAWEI_SK"), required("HUAWEI_REGION"))
-        system_lines = list_system_lines(client)
+        retry = HuaweiRateLimitRetry()
+        system_lines = list_system_lines(client, retry)
         plans = build_plan(system_lines)
 
     values, failures = resolve_plan(
@@ -146,7 +149,7 @@ def run(args):
 
     results = sync_records(
         client, zone_id, domain, ROOT / "dns_records.json", values, failures,
-        legacy_overseas_lines(system_lines),
+        legacy_overseas_lines(system_lines), retry=retry,
     )
     for detail in notification_text(results, plans):
         print(detail)

@@ -251,7 +251,17 @@ def select_default_addresses(domestic, kind, provinces):
                 return True
         return False
 
+    local_groups = groups
     missing = [group for group in groups if not reserve(group, set())]
+    if missing and kind == "A":
+        groups = {
+            f"{province}{carrier}": local_groups[f"{province}{carrier}"] + [
+                address for neighbor in NEARBY_PROVINCES[province] for address in addresses
+                if provinces.matches(address, neighbor)
+            ]
+            for province in DEFAULT_PROVINCES for carrier, addresses in candidates.items()
+        }
+        missing = [group for group in missing if not reserve(group, set())]
     if missing:
         return [], missing
 
@@ -259,7 +269,7 @@ def select_default_addresses(domestic, kind, provinces):
     result = [first_choices[group] for group in groups]
     selected = set(result)
     for _ in range(1, MAX_DEFAULT_GROUP_RECORDS):
-        for addresses in groups.values():
+        for addresses in local_groups.values():
             if len(result) >= MAX_DEFAULT_RECORDS:
                 return result, []
             choice = next((address for address in addresses if address not in selected), None)

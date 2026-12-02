@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -17,6 +18,25 @@ from huaweicloudsdkdns.v2.region.dns_region import DnsRegion
 
 SDK_ERRORS = (SdkException,)
 OVERSEAS_REGION_IDS = {"ANTARCTICA", "AF", "OA", "EU", "LA", "NA", "AP"}
+RATE_LIMIT_WAIT = 300
+
+
+class HuaweiRateLimitRetry:
+    def __init__(self):
+        self.used = False
+
+    def __call__(self, operation, request):
+        try:
+            return operation(request)
+        except SdkException as exc:
+            if self.used or not (
+                getattr(exc, "status_code", None) == 429 or str(getattr(exc, "error_code", "")) == "429"
+            ):
+                raise
+            self.used = True
+        print("⏳ 华为云 API 限流（429），暂停 5 分钟后继续未完成的操作", flush=True)
+        time.sleep(RATE_LIMIT_WAIT)
+        return operation(request)
 
 
 def sdk_client(ak, sk, region):
@@ -34,10 +54,13 @@ def normalized_name(value):
     return name + "."
 
 
-def list_system_lines(client):
+def list_system_lines(client, retry=None):
+    retry = HuaweiRateLimitRetry() if retry is None else retry
     lines = []
     while True:
-        response = client.list_system_lines(ListSystemLinesRequest(locale="zh-cn", limit=500, offset=len(lines)))
+        response = retry(
+            client.list_system_lines, ListSystemLinesRequest(locale="zh-cn", limit=500, offset=len(lines)),
+        )
         page = response.lines or []
         lines.extend(page)
         if len(page) < 500:
@@ -61,12 +84,13 @@ def legacy_overseas_lines(system_lines):
     return retired - {"Abroad", "default_view"}
 
 
-def list_records(client, zone_id, domain):
+def list_records(client, zone_id, domain, retry=None):
+    retry = HuaweiRateLimitRetry() if retry is None else retry
     records = {}
     marker = None
     while True:
-        response = client.show_record_set_by_zone(
-            ShowRecordSetByZoneRequest(zone_id=zone_id, limit=100, marker=marker)
+        response = retry(
+            client.show_record_set_by_zone, ShowRecordSetByZoneRequest(zone_id=zone_id, limit=100, marker=marker),
         )
         page = response.recordsets or []
         for record in page:
@@ -120,13 +144,14 @@ def write_manifest(path, zone_id, domain, ids):
             temporary.unlink(missing_ok=True)
 
 
-def sync_records(client, zone_id, domain, manifest_path, values, failures, retired_lines=()):
+def sync_records(client, zone_id, domain, manifest_path, values, failures, retired_lines=(), retry=None):
     """Reconcile active records and retire overseas records after their replacement is ready."""
-    zone = client.show_public_zone(ShowPublicZoneRequest(zone_id=zone_id))
+    retry = HuaweiRateLimitRetry() if retry is None else retry
+    zone = retry(client.show_public_zone, ShowPublicZoneRequest(zone_id=zone_id))
     if normalized_name(zone.name) != domain:
         raise ValueError("配置的目标域名与 zone_id 对应的公网根域名不同")
     manifest = read_manifest(manifest_path, zone_id, domain)
-    existing = list_records(client, zone_id, domain)
+    existing = list_records(client, zone_id, domain, retry)
     ids = dict(manifest or {})
     results = []
     for key, addresses in values.items():
@@ -149,7 +174,7 @@ def sync_records(client, zone_id, domain, manifest_path, values, failures, retir
             ids[key] = record.id
         try:
             if record is None:
-                created = client.create_record_set_with_line(CreateRecordSetWithLineRequest(
+                created = retry(client.create_record_set_with_line, CreateRecordSetWithLineRequest(
                     zone_id=zone_id,
                     body=CreateRecordSetWithLineRequestBody(
                         name=domain, line=line, type=kind, records=addresses, ttl=300,
@@ -162,7 +187,7 @@ def sync_records(client, zone_id, domain, manifest_path, values, failures, retir
             elif set(record.records or []) == set(addresses):
                 results.append((key, "跳过", addresses, "地址相同"))
             else:
-                client.update_record_sets(UpdateRecordSetsRequest(
+                retry(client.update_record_sets, UpdateRecordSetsRequest(
                     zone_id=zone_id, recordset_id=record.id,
                     body=UpdateRecordSetsReq(name=domain, type=kind, records=addresses),
                 ))
@@ -178,7 +203,7 @@ def sync_records(client, zone_id, domain, manifest_path, values, failures, retir
         record = existing.get(key)
         if record is not None:
             try:
-                client.delete_record_sets(DeleteRecordSetsRequest(zone_id=zone_id, recordset_id=record.id))
+                retry(client.delete_record_sets, DeleteRecordSetsRequest(zone_id=zone_id, recordset_id=record.id))
             except SdkException as exc:
                 error = getattr(exc, "error_code", None) or type(exc).__name__
                 results.append((key, "失败", [], f"删除旧境外记录集失败：{error}"))
